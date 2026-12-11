@@ -11,7 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 import db
 from classifier import make_summary
-from crawler import _fetch, extract_detail, _clean_lines
+from crawler import _fetch, extract_detail
 
 
 def main():
@@ -29,11 +29,9 @@ def main():
         if not html:
             return None
         title, date, text, atts, content_html = extract_detail(html, r["url"])
-        # 标题以库内为准（库内已修复过截断问题）
-        title = r["title"]
-        text = re.sub(r"\n{3,}", "\n\n",
-                      _clean_lines(text, title=title,
-                                   attach_names=[a["name"] for a in atts]))
+        # extract_detail 已做行清洗（标题以库内为准），这里仅合并多余空行，
+        # 避免二次清洗改变摘要口径
+        text = re.sub(r"\n{3,}", "\n\n", text)
         return {
             "id": r["id"],
             "content": text[:50000],

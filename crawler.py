@@ -1,18 +1,22 @@
 """爬虫引擎：抓取政府网站列表页 -> 详情页 -> 分类入库"""
+import datetime
 import json
+import os
 import re
 import time
+import warnings
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
+from requests.adapters import HTTPAdapter
 from bs4 import BeautifulSoup
 
 import db
 from classifier import is_power_related, make_summary
-from llm_classifier import analyze_guidance, classify_smart as classify
+from llm_classifier import classify_and_guidance
 
 log = logging.getLogger("crawler")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -24,8 +28,65 @@ HEADERS = {
 }
 TIMEOUT = 20
 
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except (TypeError, ValueError):
+        return default
+
+
+# 按域名限速：同一 host 请求发起间隔（秒）与最大并发，避免多线程同时锤同一政府站
+HOST_MIN_INTERVAL = _env_float("CRAWL_HOST_INTERVAL", 0.3)
+HOST_MAX_CONCURRENCY = max(1, _env_int("CRAWL_HOST_CONCURRENCY", 2))
+_host_gate_guard = threading.Lock()
+_host_locks = {}
+_host_last = {}
+_host_semaphores = {}
+
+
+def _reset_host_gates_for_tests():
+    with _host_gate_guard:
+        _host_locks.clear()
+        _host_last.clear()
+        _host_semaphores.clear()
+
+
+def _host_semaphore(host):
+    with _host_gate_guard:
+        sem = _host_semaphores.get(host)
+        if sem is None:
+            sem = threading.Semaphore(HOST_MAX_CONCURRENCY)
+            _host_semaphores[host] = sem
+        return sem
+
+
+def _wait_for_host(url):
+    """按 host 预约请求时刻并等待到点：同域请求起始至少间隔 HOST_MIN_INTERVAL 秒"""
+    interval = HOST_MIN_INTERVAL
+    if interval <= 0:
+        return
+    host = urlparse(url).netloc or url
+    with _host_gate_guard:
+        lock = _host_locks.setdefault(host, threading.Lock())
+    with lock:
+        now = time.monotonic()
+        scheduled = max(now, _host_last.get(host, 0.0))
+        _host_last[host] = scheduled + interval
+        delay = scheduled - now
+    if delay > 0:
+        time.sleep(delay)
+
 # 站点配置：
 #   urls: 列表页；power_site: True 表示电力专门网站（不做相关性过滤）
+#   enabled: False 表示停用并跳过抓取（保留配置，改回 True 即恢复）
 SITES = [
     {
         "name": "国家发改委",
@@ -68,6 +129,9 @@ SITES = [
         "name": "上海市政府",
         "urls": ["https://www.shanghai.gov.cn/nw2407/index.html"],
         "power_site": False,
+        # 停用（2026-12 复核）：列表页可解析，但栏目以规章/办法为主，
+        # 抽样最新 10 条经相关性过滤全部不通过，长期零产出，避免每日无效抓取详情页
+        "enabled": False,
     },
     {
         "name": "上海市发改委",
@@ -83,6 +147,9 @@ SITES = [
         "name": "上海市住建委",
         "urls": ["https://zjw.sh.gov.cn/zwgk/index.html"],
         "power_site": False,
+        # 停用（2026-12 复核）：最新 10 条均为住房/城市更新规划，
+        # 经相关性过滤全部不通过，长期零产出，避免每日无效抓取详情页
+        "enabled": False,
     },
     {
         "name": "上海环交所",
@@ -146,10 +213,47 @@ def _decode_response(r):
     return text
 
 
+_http_local = threading.local()
+
+
+def _session():
+    """线程本地 Session（连接复用）；Session 非线程安全，故按线程隔离"""
+    s = getattr(_http_local, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.headers.update(HEADERS)
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=8, max_retries=0)
+        s.mount("https://", adapter)
+        s.mount("http://", adapter)
+        _http_local.session = s
+    return s
+
+
+def _do_get(url):
+    """发一次 GET（受按域名限速/并发上限约束）：默认校验 TLS；
+    仅当证书校验失败时降级不校验重试一次并记日志。
+
+    少数政府站使用自签/过期证书，无法通过校验；但全局 verify=False 会让所有
+    请求暴露在中间人风险下，故只在必要时、针对该次请求降级。
+    """
+    host = urlparse(url).netloc or url
+    with _host_semaphore(host):
+        _wait_for_host(url)
+        try:
+            return _session().get(url, timeout=TIMEOUT, verify=True)
+        except requests.exceptions.SSLError as e:
+            log.warning("TLS 校验失败，降级不校验重试: %s (%s)", url, e)
+            # 仅此次降级抑制告警；正常请求的证书问题仍可见，不再全局关闭告警
+            from urllib3.exceptions import InsecureRequestWarning
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", InsecureRequestWarning)
+                return _session().get(url, timeout=TIMEOUT, verify=False)
+
+
 def _fetch(url, retries=2):
     for attempt in range(retries + 1):
         try:
-            r = requests.get(url, headers=HEADERS, timeout=TIMEOUT, verify=False)
+            r = _do_get(url)
             if r.status_code == 200:
                 return _decode_response(r)
             # 限流/服务端错误重试；其余状态（如 404）直接放弃
@@ -159,12 +263,21 @@ def _fetch(url, retries=2):
         except Exception as e:
             if attempt == retries:
                 log.warning("fetch fail %s: %s", url, e)
-        time.sleep(1)
+        if attempt < retries:
+            time.sleep(1 + attempt)  # 线性退避，避免限流时立即重试
     return None
 
 
+def _valid_ymd(y, m, d):
+    try:
+        datetime.date(int(y), int(m), int(d))
+        return True
+    except (ValueError, TypeError):
+        return False
+
+
 def _norm_date(m):
-    if not m:
+    if not m or not _valid_ymd(m.group(1), m.group(2), m.group(3)):
         return None
     return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
 
@@ -197,7 +310,7 @@ URL_DATE_RES = [
 def _date_from_url(url):
     for rx in URL_DATE_RES:
         m = rx.search(url)
-        if m:
+        if m and _valid_ymd(m.group(1), m.group(2), m.group(3)):
             return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
     return None
 
@@ -240,7 +353,7 @@ def extract_nea_json(html, base_url):
     for ds_id in re.findall(r'data="datasource:([0-9a-f]{16,})"', html):
         js_url = urljoin(base_url, f"ds_{ds_id}.json")
         try:
-            r = requests.get(js_url, headers=HEADERS, timeout=TIMEOUT, verify=False)
+            r = _do_get(js_url)
             if r.status_code != 200:
                 continue
             data = r.json()
@@ -359,9 +472,19 @@ def _build_content_html(node, title="", attach_names=()):
         return None
     work = BeautifulSoup(str(node), "lxml")
     root = work.body or work
-    # div/section 当作段落，span/font/a 等拆壳只留文本
-    for t in root.find_all(["div", "section", "article"]):
-        t.name = "p"
+    # 本函数独立调用时也要安全：脚本/样式等黑名单标签整块删除（而非拆壳留文本）
+    for t in root.find_all(["script", "style", "iframe", "form", "button",
+                            "select", "nav", "header", "footer"]):
+        t.decompose()
+    # div/section：含块级子节点的是容器，拆壳保留子块；叶子节点才改名为段落
+    # （旧逻辑一律改名 p，会生成 <p><p>…</p></p> 这类无效嵌套）
+    _CONTAINER_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "ul", "ol", "li",
+                       "table", "blockquote", "div", "section", "article", "tr"}
+    for t in list(root.find_all(["div", "section", "article"])):
+        if t.find(_CONTAINER_TAGS):
+            t.unwrap()
+        else:
+            t.name = "p"
     for t in root.find_all(True):
         if t.name not in ALLOWED_HTML_TAGS:
             t.unwrap()
@@ -450,6 +573,10 @@ def extract_detail(html, url):
 
 
 def _process_article(item, site):
+    # 双重去重保险：crawl_site 已预过滤，这里防直接调用/并发下重复抓取+LLM；
+    # 负缓存命中同样跳过（TTL 内已被判定与电力不相关）
+    if db.existing_urls([item["url"]]) or db.recently_rejected_urls([item["url"]]):
+        return None
     html = _fetch(item["url"])
     if not html:
         return None
@@ -462,9 +589,11 @@ def _process_article(item, site):
         return None
     publish_date = item["publish_date"] or date or _date_from_url(item["url"])
     if not site["power_site"] and not is_power_related(title, text):
+        # 记入负缓存：TTL 内列表页再出现该链接时不再重复抓详情判定
+        db.record_rejected_url(item["url"], source=site["name"], title=title)
         return None
-    category = classify(title, text)
-    g_level, g_reason = analyze_guidance(title, text)
+    # 分类 + 指导价值一次 LLM 请求完成（失败时分类回退关键词，见 llm_classifier）
+    category, g_level, g_reason = classify_and_guidance(title, text)
     return {
         "url": item["url"],
         "title": title,
@@ -480,9 +609,25 @@ def _process_article(item, site):
     }
 
 
+def _process_article_worker(item, site):
+    """线程池工作入口：任务结束后关闭该工作线程的 DB 连接，避免连接随线程消亡泄漏"""
+    try:
+        return _process_article(item, site)
+    finally:
+        db.close_conn()
+
+
 def crawl_site(site):
-    """抓取单个站点，返回 (新增数, 发现数)"""
-    links, seen = [], set()
+    """抓取单个站点，返回 (新增数, 发现数, 跳过数)。
+
+    流程：汇总各列表页候选 → 按日期全局排序后截断 MAX_PER_SITE →
+    预过滤已入库/负缓存 URL（省去重复详情抓取与 LLM 调用）→ 并发处理新文章。
+    跳过数 = 已收录 + 负缓存（TTL 内判定不相关）命中数。
+    """
+    if not site.get("enabled", True):
+        log.info("%s 已停用，跳过", site["name"])
+        return 0, 0, 0
+    by_url = {}
     for lu in site["urls"]:
         html = _fetch(lu)
         log.info("%s list %s -> %s", site["name"], lu,
@@ -493,58 +638,81 @@ def crawl_site(site):
         n_html = extract_links(html, lu)
         log.info("%s parsed: json=%d html=%d", site["name"], len(n_json), len(n_html))
         for it in n_json + n_html:
-            if it["url"] not in seen:
-                seen.add(it["url"])
-                links.append(it)
+            prev = by_url.get(it["url"])
+            if prev is None:
+                by_url[it["url"]] = it
+            else:  # 同一链接被多个列表页收录时，补齐先到记录缺失的日期/摘要
+                prev["publish_date"] = prev.get("publish_date") or it.get("publish_date")
+                prev["summary"] = prev.get("summary") or it.get("summary")
+    links = sorted(by_url.values(),
+                   key=lambda x: (x.get("publish_date") or ""), reverse=True)
     links = links[:MAX_PER_SITE]
+    urls = [it["url"] for it in links]
+    known = db.existing_urls(urls) | db.recently_rejected_urls(urls)
+    fresh = [it for it in links if it["url"] not in known]
+    skipped = len(links) - len(fresh)
+    log.info("%s: 发现 %d 条，跳过（已收录/负缓存）%d 条，待抓取 %d 条",
+             site["name"], len(links), skipped, len(fresh))
     new_count = 0
     with ThreadPoolExecutor(max_workers=6) as ex:
-        futs = {ex.submit(_process_article, it, site): it for it in links}
+        futs = {ex.submit(_process_article_worker, it, site): it for it in fresh}
         for fut in as_completed(futs):
             try:
                 art = fut.result()
                 if art and db.insert_article(art):
                     new_count += 1
             except Exception as e:
-                log.warning("process fail: %s", e)
-    return new_count, len(links)
+                log.warning("process fail %s: %s", futs[fut]["url"], e)
+    return new_count, len(links), skipped
 
 
 def run_crawl(trigger="manual"):
     """执行一次完整抓取（可在后台线程/调度器中调用）"""
     if not _crawl_lock.acquire(blocking=False):
         return {"ok": False, "message": "已有抓取任务进行中"}
-    log_id = db.log_start()
-    _set_status(running=True, done=False, progress="开始抓取…", result=None)
-    total_new, total_found, errors = 0, 0, []
+    total_new, total_found, total_skipped, errors = 0, 0, 0, []
+    log_id = None
     try:
-        for i, site in enumerate(SITES, 1):
-            _set_status(progress=f"({i}/{len(SITES)}) 正在抓取：{site['name']}")
+        log_id = db.log_start()
+        pruned = db.prune_rejected_urls()
+        if pruned:
+            log.info("清理过期负缓存记录 %d 条", pruned)
+        _set_status(running=True, done=False, progress="开始抓取…", result=None)
+        enabled_sites = [s for s in SITES if s.get("enabled", True)]
+        for i, site in enumerate(enabled_sites, 1):
+            _set_status(progress=f"({i}/{len(enabled_sites)}) 正在抓取：{site['name']}")
             try:
-                new, found = crawl_site(site)
+                new, found, skipped = crawl_site(site)
                 total_new += new
                 total_found += found
-                log.info("%s: %d new / %d found", site["name"], new, found)
+                total_skipped += skipped
+                log.info("%s: %d new / %d found / %d skipped",
+                         site["name"], new, found, skipped)
             except Exception as e:
                 errors.append(f"{site['name']}: {e}")
                 log.exception("site fail %s", site["name"])
             time.sleep(0.5)  # 礼貌间隔
         status = "success" if not errors else "partial"
-        msg = f"新增 {total_new} 条，共发现 {total_found} 条"
+        msg = f"新增 {total_new} 条，共发现 {total_found} 条，跳过 {total_skipped} 条（已收录/负缓存）"
         if errors:
             msg += "；部分站点失败：" + "；".join(errors)
         db.log_finish(log_id, status, total_new, total_found, msg)
         result = {"ok": True, "new": total_new, "found": total_found,
-                  "errors": errors, "message": msg}
+                  "skipped": total_skipped, "errors": errors, "message": msg}
         _set_status(running=False, done=True, progress="完成", result=result)
-        _crawl_lock.release()
         return result
     except Exception as e:
-        db.log_finish(log_id, "failed", total_new, total_found, str(e))
-        _set_status(running=False, done=True, progress="失败",
-                    result={"ok": False, "message": str(e)})
+        if log_id is not None:
+            try:
+                db.log_finish(log_id, "failed", total_new, total_found, str(e))
+            except Exception:
+                log.exception("写入抓取失败日志失败")
+        result = {"ok": False, "new": total_new, "found": total_found,
+                  "skipped": total_skipped, "errors": errors, "message": str(e)}
+        _set_status(running=False, done=True, progress="失败", result=result)
+        return result
+    finally:
         _crawl_lock.release()
-        return {"ok": False, "message": str(e)}
 
 
 def run_crawl_async(trigger="manual"):

@@ -3,6 +3,12 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="电力行业重点资讯聚合平台：聚合政府与监管机构电力资讯，自动分类并评估指导价值">
+<!-- 禁止搜索引擎收录与自动抓取：与 robots.txt、_headers 的 X-Robots-Tag 配合 -->
+<meta name="robots" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+<meta name="googlebot" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+<meta name="bingbot" content="noindex, nofollow, noarchive, nosnippet, noimageindex">
+<meta name="referrer" content="no-referrer">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='0.9em' font-size='90'>⚡</text></svg>">
 <title>电力行业重点资讯聚合平台</title>
 <link rel="stylesheet" href="./style.css">
@@ -12,7 +18,7 @@
   <div class="brand">
     <div>
       <h1>电力行业重点资讯聚合平台</h1>
-      <p class="subtitle" id="lastCrawl">数据来源：13 家政府/监管机构网站</p>
+      <p class="subtitle" id="lastCrawl">数据来源：政府/监管机构网站</p>
     </div>
   </div>
   <div class="actions">
@@ -41,14 +47,15 @@
     <ul id="categoryList" class="filter-list"></ul>
     <h3>🏛️ 来源</h3>
     <ul id="sourceList" class="filter-list"></ul>
+    <p class="noindex-note">🚫 已设置禁止收录标识<br>搜索引擎与自动爬虫请勿抓取（noindex · robots.txt）</p>
   </aside>
 
   <main class="main">
     <div class="toolbar">
-      <input id="searchInput" type="search" placeholder="搜索标题/摘要关键词…">
-      <input id="dateFrom" type="date" title="开始日期">
+      <input id="searchInput" type="search" aria-label="搜索标题或摘要关键词" placeholder="搜索标题/摘要关键词…">
+      <input id="dateFrom" type="date" title="开始日期" aria-label="开始日期">
       <span>—</span>
-      <input id="dateTo" type="date" title="结束日期">
+      <input id="dateTo" type="date" title="结束日期" aria-label="结束日期">
       <button id="searchBtn" class="btn-secondary">搜索</button>
       <label class="star-toggle"><input type="checkbox" id="starOnly"> ⭐ 只看高指导价值</label>
     </div>
@@ -61,10 +68,10 @@
 </div>
 
 <!-- 详情弹窗 -->
-<div id="modal" class="modal hidden">
-  <div class="modal-mask" onclick="closeModal()"></div>
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="mTitle">
+  <div class="modal-mask" id="modalMask"></div>
   <div class="modal-body">
-    <button class="modal-close" onclick="closeModal()">✕</button>
+    <button class="modal-close" id="modalClose" aria-label="关闭">✕</button>
     <div class="modal-scroll">
       <h2 id="mTitle"></h2>
       <div class="m-meta" id="mMeta"></div>

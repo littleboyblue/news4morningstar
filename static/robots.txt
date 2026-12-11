@@ -1,0 +1,32 @@
+# 禁止一切自动抓取与搜索引擎收录
+# 与页面 meta robots（noindex/nofollow）及 _headers 的 X-Robots-Tag 配合生效
+User-agent: *
+Disallow: /
+
+# AI / 训练类爬虫（同上，显式声明）
+User-agent: GPTBot
+Disallow: /
+
+User-agent: OAI-SearchBot
+Disallow: /
+
+User-agent: ChatGPT-User
+Disallow: /
+
+User-agent: CCBot
+Disallow: /
+
+User-agent: ClaudeBot
+Disallow: /
+
+User-agent: Google-Extended
+Disallow: /
+
+User-agent: Applebot-Extended
+Disallow: /
+
+User-agent: Meta-ExternalAgent
+Disallow: /
+
+User-agent: Bytespider
+Disallow: /

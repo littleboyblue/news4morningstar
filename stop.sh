@@ -3,7 +3,7 @@
 cd "$(dirname "$0")"
 
 PID_FILE=.server.pid
-PORT=12333
+PORT="${PORT:-12333}"
 
 stopped=0
 if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then

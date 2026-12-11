@@ -39,6 +39,7 @@ def main():
                 changes.append((title, old, new))
                 conn.execute("UPDATE articles SET category=? WHERE id=?", (new, aid))
             if i % 20 == 0:
+                conn.commit()  # 定期落盘，中断时已完成部分不丢失
                 print(f"  进度 {i}/{len(rows)}")
     conn.commit()
 

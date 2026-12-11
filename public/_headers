@@ -1,0 +1,10 @@
+# Cloudflare Pages 响应头（全站 /*，含 data/*.json）
+# - X-Robots-Tag：禁止搜索引擎收录与自动抓取（与页面 meta robots、robots.txt 配合）
+# - CSP：仅允许同源脚本/样式/数据（正文为服务端白名单净化 HTML，不依赖内联脚本/样式/外链资源）
+/*
+  X-Robots-Tag: noindex, nofollow, noarchive, nosnippet, noimageindex
+  Referrer-Policy: no-referrer
+  X-Content-Type-Options: nosniff
+  Strict-Transport-Security: max-age=31536000
+  Permissions-Policy: camera=(), microphone=(), geolocation=()
+  Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'

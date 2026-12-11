@@ -2,11 +2,12 @@ const state = { category: '全部', source: '全部', keyword: '', dateFrom: '',
 const $ = s => document.querySelector(s);
 
 /* 静态数据（由 export_static.py 生成，Pages 托管） */
-let ARTICLES = [];      // data/index.json：全部文章元数据，已按发布时间倒序
+let ARTICLES = [];      // 文章元数据：index.json 清单指向的各年份分片合并而成，已按发布时间倒序
 let DAY_COUNTS = {};    // data/day_counts.json：{ '2026-09-24': 15, ... }
 
 async function api(url, opts) {
   const r = await fetch(url, opts);
+  if (!r.ok) throw new Error(`请求失败: ${r.status} ${url}`);
   return r.json();
 }
 
@@ -53,7 +54,7 @@ function renderFilter(sel, key, rows) {
 function li(name, count, active) {
   const el = document.createElement('li');
   el.className = active ? 'active' : '';
-  el.innerHTML = `<span>${name}</span><span class="count">${count}</span>`;
+  el.innerHTML = `<span>${esc(name)}</span><span class="count">${Number(count) || 0}</span>`;
   return el;
 }
 
@@ -84,6 +85,8 @@ function loadArticles() {
       : (a.guidance_level === '中' ? '<span class="tag mid">☆ 值得跟踪</span>' : '');
     const card = document.createElement('div');
     card.className = 'card';
+    card.tabIndex = 0;
+    card.setAttribute('role', 'button');
     card.innerHTML = `
       <div class="card-title">${esc(a.title)}</div>
       <div class="card-summary">${esc(a.summary || '（暂无摘要，点击查看详情）')}</div>
@@ -91,9 +94,12 @@ function loadArticles() {
         ${gBadge}
         <span class="tag">${esc(a.category)}</span>
         <span class="tag src">${esc(a.source)}</span>
-        <span class="date">${a.publish_date || ''}</span>
+        <span class="date">${esc(a.publish_date || '')}</span>
       </div>`;
     card.onclick = () => openDetail(a.id);
+    card.onkeydown = e => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openDetail(a.id); }
+    };
     list.appendChild(card);
   });
   renderPagination(filtered.length);
@@ -118,12 +124,18 @@ function renderPagination(total) {
 
 /* ---------- 详情 ---------- */
 async function openDetail(id) {
-  const a = await api('data/articles/' + id + '.json');
+  let a;
+  try {
+    a = await api('data/articles/' + id + '.json');
+  } catch (e) {
+    toast('详情加载失败，请稍后再试', 'err', 5000);
+    return;
+  }
   $('#mTitle').textContent = a.title;
   $('#mMeta').innerHTML =
     `<span class="tag">${esc(a.category)}</span>
      <span class="tag src">${esc(a.source)}</span>
-     <span class="date" style="margin-left:0">${a.publish_date || ''} 发布 · ${a.fetched_at} 收录</span>`;
+     <span class="date">${esc(a.publish_date || '')} 发布 · ${esc(a.fetched_at || '')} 收录</span>`;
   const g = $('#mGuidance');
   if (a.guidance_level) {
     const icon = a.guidance_level === '高' ? '⭐' : (a.guidance_level === '中' ? '☆' : '·');
@@ -186,6 +198,8 @@ function closeModal() {
   $('#modal').classList.add('hidden');
   document.body.style.overflow = '';
 }
+$('#modalClose').onclick = closeModal;
+$('#modalMask').onclick = closeModal;
 
 function esc(s) {
   return (s || '').replace(/[&<>"']/g, c =>
@@ -279,11 +293,28 @@ $('#searchBtn').onclick = () => {
 $('#searchInput').addEventListener('keydown', e => { if (e.key === 'Enter') $('#searchBtn').click(); });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') closeModal(); });
 
+/* 加载文章索引：index.json 为分片清单 {total, shards:[...]} 时并发拉取各年份分片合并；
+   兼容旧格式（index.json 直接是数组） */
+async function loadArticleIndex() {
+  const manifest = await api('data/index.json');
+  if (Array.isArray(manifest)) return manifest;
+  const shards = await Promise.all(
+    (manifest.shards || []).map(name => api('data/' + name)));
+  const all = shards.flat();
+  all.sort((a, b) => {
+    const ka = a.publish_date || a.fetched_at || '';
+    const kb = b.publish_date || b.fetched_at || '';
+    if (ka !== kb) return ka < kb ? 1 : -1;
+    return (b.id || 0) - (a.id || 0);
+  });
+  return all;
+}
+
 /* 启动：加载静态数据后渲染 */
 (async () => {
   try {
     [ARTICLES, DAY_COUNTS] = await Promise.all([
-      api('data/index.json'),
+      loadArticleIndex(),
       api('data/day_counts.json'),
     ]);
   } catch (e) {

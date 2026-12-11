@@ -1,8 +1,6 @@
-"""电力行业资讯聚合平台 - Flask 后端"""
+"""电力行业资讯聚合平台 - Flask 后端（仅本地调试用，线上为静态站）"""
+import hmac
 import os
-
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)  # 政府站自签/弱证书
 
 from flask import Flask, jsonify, request, send_from_directory
 from apscheduler.schedulers.background import BackgroundScheduler
@@ -22,6 +20,12 @@ scheduler.add_job(lambda: crawler.run_crawl(trigger="schedule"),
 @app.route("/")
 def index():
     return send_from_directory("static", "index.html")
+
+
+@app.route("/robots.txt")
+def robots_txt():
+    """本地模式同样提供禁止抓取声明（线上由 Pages 直接托管 public/robots.txt）"""
+    return send_from_directory("static", "robots.txt")
 
 
 @app.route("/data/<path:p>")
@@ -70,8 +74,21 @@ def api_stats():
     return jsonify(db.get_stats())
 
 
+def _refresh_authorized():
+    """触发抓取接口的授权：设置了 REFRESH_TOKEN 时必须以 X-Refresh-Token 头提供；
+    未设置时仅允许本机回环地址访问（默认部署仅本机绑定，局域网开放请务必设 Token）"""
+    token = os.environ.get("REFRESH_TOKEN", "").strip()
+    if token:
+        provided = request.headers.get("X-Refresh-Token", "") or \
+            request.headers.get("Authorization", "").removeprefix("Bearer ").strip()
+        return hmac.compare_digest(provided, token)
+    return request.remote_addr in ("127.0.0.1", "::1")
+
+
 @app.route("/api/refresh", methods=["POST"])
 def api_refresh():
+    if not _refresh_authorized():
+        return jsonify({"ok": False, "message": "未授权：请从本机访问，或设置 REFRESH_TOKEN 并提供 X-Refresh-Token 请求头"}), 401
     if crawler.get_status()["running"]:
         return jsonify({"ok": False, "message": "抓取任务正在进行中"}), 409
     crawler.run_crawl_async(trigger="manual")
@@ -84,7 +101,7 @@ def api_refresh_status():
 
 
 if __name__ == "__main__":
-    db.init_db()
+    db.init_db(mark_interrupted=True)
     scheduler.start()
     # HOST 默认仅本机访问（局域网开放请设 HOST=0.0.0.0）；PORT 默认 12333
     host = os.environ.get("HOST", "127.0.0.1")

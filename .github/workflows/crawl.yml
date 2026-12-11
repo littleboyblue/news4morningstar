@@ -16,10 +16,12 @@ concurrency:
 jobs:
   crawl:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      # 固定到 commit SHA 防标签被劫持/漂移，注释标明对应主版本（升级时同步更新）
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
           cache: pip
@@ -28,19 +30,35 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: 抓取资讯（LLM 分类，无 Key 时自动回退关键词分类）
+        id: crawl
         env:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           CLASSIFY_MODE: llm
         run: |
-          python -c "
-          import crawler, json
-          print(json.dumps(crawler.run_crawl(trigger='schedule'), ensure_ascii=False, indent=2))
-          "
+          python - <<'PY'
+          import json, os, crawler
+          result = crawler.run_crawl(trigger='schedule')
+          print(json.dumps(result, ensure_ascii=False, indent=2))
+          ok = "true" if result.get("ok") else "false"
+          errors = result.get("errors") or []
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"ok={ok}\n")
+              f.write(f"errors={len(errors)}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("## 抓取结果\n\n")
+              f.write(f"- 状态：{'成功' if result.get('ok') else '失败'}\n")
+              f.write(f"- 新增 {result.get('new', 0)} 条，发现 {result.get('found', 0)} 条，已收录跳过 {result.get('skipped', 0)} 条\n")
+              if errors:
+                  f.write(f"- 部分站点失败：{'; '.join(errors)}\n")
+                  print(f"::warning::部分站点抓取失败：{'; '.join(errors)}")
+          PY
 
       - name: 导出静态站点
+        if: steps.crawl.outputs.ok == 'true'
         run: python export_static.py
 
       - name: 提交数据与静态产物
+        if: steps.crawl.outputs.ok == 'true'
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -51,3 +69,17 @@ jobs:
             git commit -m "chore: 定时抓取 $(date -u +'%Y-%m-%d %H:%M') UTC"
             git push
           fi
+
+      # 抓取整体失败（ok != true，含步骤异常中断）时标记 workflow 失败以便告警；
+      # 部分站点失败为 partial，数据仍已发布，仅在上一步发出 warning
+      - name: 检查抓取结果
+        if: always()
+        run: |
+          if [ "${{ steps.crawl.outputs.ok }}" != "true" ]; then
+            echo "::error::抓取失败或未完成，跳过发布（outputs.ok='${{ steps.crawl.outputs.ok }}'）"
+            exit 1
+          fi
+          if [ -n "${{ steps.crawl.outputs.errors }}" ] && [ "${{ steps.crawl.outputs.errors }}" != "0" ]; then
+            echo "::warning::部分站点抓取失败，详见抓取步骤输出与 crawl_log"
+          fi
+          echo "抓取成功，新增已提交发布"

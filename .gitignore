@@ -23,6 +23,8 @@ data/*.db-wal
 data/server.log
 server.log
 *.log
+public.tmp/
+public.old/
 
 # ===== 工具与系统 =====
 .pi/
